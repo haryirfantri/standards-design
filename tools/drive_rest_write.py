@@ -255,8 +255,12 @@ class WriteRestBackend(dr.ReadOnlyRestBackend):
 
     def update(self, file_id: str, src: Path) -> None:
         self._guard()
+        self.update_bytes(file_id, self._read_local(src))
+
+    def update_bytes(self, file_id: str, data: bytes) -> None:
+        """Use the same immutable bytes the executor fingerprinted, not a reopened path."""
+        self._guard()
         _, parent, name = self._check_current(_id(file_id))
-        data = self._read_local(src)
         self._expected.pop(file_id)  # consumed: another write needs a new authorized observation
         q = urllib.parse.urlencode({"supportsAllDrives": "true", "fields": META_FIELDS})
         self._mutate("PATCH", f"{UPLOAD_API}/{file_id}?uploadType=media&{q}", {"Content-Type": "application/octet-stream"}, data)
@@ -264,8 +268,12 @@ class WriteRestBackend(dr.ReadOnlyRestBackend):
 
     def upload(self, src: Path, parent_id: str, name: str | None = None) -> str:
         self._guard()
-        final = self._check_destination(_id(parent_id), name or src.name)
-        data = self._read_local(src)
+        return self.upload_bytes(self._read_local(src), parent_id, src.name if name is None else name)
+
+    def upload_bytes(self, data: bytes, parent_id: str, name: str) -> str:
+        """Upload the exact immutable bytes verified by the executor."""
+        self._guard()
+        final = self._check_destination(_id(parent_id), name)
         mime = mimetypes.guess_type(final)[0] or "application/octet-stream"
         boundary = uuid.uuid4().hex
         meta = json.dumps({"name": final, "parents": [parent_id]}).encode("utf-8")

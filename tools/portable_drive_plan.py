@@ -177,7 +177,7 @@ class FrozenDrive(pd.DriveBackend):
                 # Existing archive content is inventoried (identity, type, size, checksums) and never fetched or changed.
                 if mime != pd.FOLDER_MIME and mime.startswith("application/vnd.google-apps."):
                     raise PortablePlanError("non-raw Drive file in archive")
-                self.archive.append({**item, "path": prefix})
+                self.archive.append({**item, "path": prefix, "parent_id": folder})
                 if mime == pd.FOLDER_MIME:
                     if prefix.count("/") >= MAX_ARCHIVE_DEPTH or len(self.archive) > MAX_ARCHIVE_ENTRIES:
                         raise PortablePlanError("archive inventory is too large or too deep")
