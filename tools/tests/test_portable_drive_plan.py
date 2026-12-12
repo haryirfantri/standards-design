@@ -228,7 +228,7 @@ class FrozenTests(unittest.TestCase):
         with self.assertRaises(pp.PortablePlanError):
             self.freeze(fake)
         fake = Fake()
-        fake.items["archive"].append({"id": "sub", "name": "sub", "mimeType": pd.FOLDER_MIME})
+        fake.items["archive"].append({"id": "doc", "name": "doc", "mimeType": "application/vnd.google-apps.document"})
         with self.assertRaises(pp.PortablePlanError):
             self.freeze(fake)
 
@@ -250,6 +250,92 @@ class FrozenTests(unittest.TestCase):
         fake.list = boom  # type: ignore[method-assign]
         with self.assertRaises(dr.AccessCheckError):
             frozen.validate_observation()
+
+
+class ArchivePolicyTests(unittest.TestCase):
+    def freeze(self, fake: Fake) -> pp.FrozenDrive:
+        with tempfile.TemporaryDirectory() as tmp:
+            return pp.FrozenDrive(fake, "root", Path(tmp))
+
+    def reason(self, fake: Fake) -> str:
+        with self.assertRaises(pp.PortablePlanError) as cm:
+            self.freeze(fake)
+        return str(cm.exception)
+
+    @staticmethod
+    def archived(fid: str, name: str = "old.md") -> dict:
+        return {"id": fid, "name": name, "mimeType": "text/markdown", "size": "1"}
+
+    def test_archive_duplicate_names_with_distinct_ids_are_inventoried(self) -> None:
+        fake = Fake()
+        fake.items["archive"].extend([self.archived("a2"), self.archived("a1")])
+        frozen = self.freeze(fake)
+        self.assertEqual([r["id"] for r in frozen.archive_inventory()], ["a1", "a2"])
+        self.assertEqual(frozen.archive_collisions(), {"99_Archive/old.md": ["a1", "a2"]})
+
+    def test_archive_order_and_collision_state_bind_the_digest(self) -> None:
+        one, two = Fake(), Fake()
+        one.items["archive"].extend([self.archived("a1"), self.archived("a2")])
+        two.items["archive"].extend([self.archived("a2"), self.archived("a1")])
+        self.assertEqual(self.freeze(one).snapshot_digest(), self.freeze(two).snapshot_digest())
+        three = Fake()
+        three.items["archive"].extend([self.archived("a1"), self.archived("a3")])
+        self.assertNotEqual(self.freeze(one).snapshot_digest(), self.freeze(three).snapshot_digest())
+        four = Fake()
+        four.items["archive"].extend([self.archived("a1"), self.archived("a2", "other.md")])
+        self.assertNotEqual(self.freeze(one).snapshot_digest(), self.freeze(four).snapshot_digest())
+
+    def test_archive_subfolders_are_inventoried_not_fetched(self) -> None:
+        fake = Fake()
+        fake.items["archive"].append({"id": "fonts", "name": "fonts", "mimeType": pd.FOLDER_MIME})
+        fake.items["fonts"] = [self.archived("f1", "a.ttf"), self.archived("f2", "a.ttf")]
+        frozen = self.freeze(fake)
+        self.assertEqual([(r["path"], r["name"]) for r in frozen.archive_inventory()],
+                         [("99_Archive", "fonts"), ("99_Archive/fonts", "a.ttf"), ("99_Archive/fonts", "a.ttf")])
+        self.assertEqual(list(frozen.bytes_by_id), ["index"])
+        fake.items["fonts"].append(self.archived("f3", "a.ttf"))
+        self.assertNotEqual(frozen.snapshot_digest(), self.freeze(fake).snapshot_digest())
+
+    def test_archive_identity_problems_are_still_refused(self) -> None:
+        fake = Fake()
+        fake.items["archive"].extend([self.archived("a1"), self.archived("a1")])
+        self.assertEqual(self.reason(fake), "duplicate Drive identity or cycle")
+        fake = Fake()
+        fake.items["archive"].append({"name": "x.md", "mimeType": "text/markdown"})
+        self.assertEqual(self.reason(fake), "missing file identity in archive")
+        fake = Fake()
+        fake.items["archive"].append(self.archived("a1", "../x"))
+        self.assertEqual(self.reason(fake), "unsafe path component")
+
+    def test_active_and_root_duplicates_stay_strict_with_distinct_reasons(self) -> None:
+        fake = Fake()
+        fake.items["root"].append(dict(fake.items["root"][0], id="other"))
+        self.assertEqual(self.reason(fake), "duplicate name in root")
+        fake = Fake()
+        fake.items["root"].append({"id": "std", "name": "01_Standards", "mimeType": pd.FOLDER_MIME})
+        fake.items["std"] = [self.archived("s1", "x.md"), self.archived("s2", "x.md")]
+        self.assertEqual(self.reason(fake), "duplicate name in active folder")
+        fake = Fake()
+        fake.items["root"].append({"id": "std", "name": "01_Standards", "mimeType": pd.FOLDER_MIME})
+        fake.items["std"] = [{"name": "x.md", "mimeType": "text/markdown"}]
+        self.assertEqual(self.reason(fake), "missing file identity in active folder")
+        fake = Fake()
+        fake.items["root"].append({"name": "x", "mimeType": "text/markdown"})
+        self.assertEqual(self.reason(fake), "missing file identity in root")
+
+    def test_archive_inventory_is_bounded(self) -> None:
+        fake = Fake()
+        fake.items["archive"].extend([self.archived(f"b{i}", f"n{i}.md") for i in range(5)])
+        with mock.patch.object(pp, "MAX_ARCHIVE_ENTRIES", 3), self.assertRaises(pp.PortablePlanError):
+            self.freeze(fake)
+
+    def test_plan_with_duplicate_archive_names_still_plans(self) -> None:
+        fake = Fake()
+        fake.items["archive"].extend([self.archived("a1", "Library-Index_v1.0.0.md"), self.archived("a2", "Library-Index_v1.0.0.md")])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pp, "source_snapshot", source), \
+                mock.patch.object(pp, "check_main", return_value="a" * 40):
+            plan = pp.export_plan(fake, "root", Path(tmp))
+        self.assertEqual([a["kind"] for a in plan["actions"]], ["UPDATE"])
 
 
 class AnchorTests(unittest.TestCase):
