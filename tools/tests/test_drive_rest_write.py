@@ -1,6 +1,7 @@
 """Tests for tools/drive_rest_write.py (issue #167). No network: every request goes to an in-memory fake Drive."""
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import re
@@ -37,6 +38,11 @@ class Resp(io.BytesIO):
         self.close()
 
 
+class Truncated(Resp):
+    def read(self, *a: object) -> bytes:
+        raise http.client.IncompleteRead(b"partial /secret/path", 10)
+
+
 class FakeDrive:
     """Just enough Drive: files with parents and bytes; records every request. Flags make it misbehave."""
 
@@ -55,6 +61,9 @@ class FakeDrive:
         self.lie_name: str | None = None  # a created entry is stored under another name
         self.lie_id: str | None = None  # a create response claims another identity
         self.bad_listing = False
+        self.truncate_after_write = False  # the mutation is applied, then reading the response fails mid-body
+        self.truncate_download = False
+        self.listing_body: bytes | None = None
 
     def meta(self, fid: str) -> dict:
         f = self.files[fid]
@@ -78,9 +87,13 @@ class FakeDrive:
         self.reqs.append(req)
         if self.fail_with:
             raise urllib.error.HTTPError(req.full_url, self.fail_with, "x", {}, io.BytesIO(b"body mentions /secret/path id=ABC"))  # type: ignore[arg-type]
+        if self.truncate_download and "alt=media" in req.full_url:
+            return Truncated(b"x")
         resp = self.route(req)
         if self.fail_after_write and req.method != "GET":
             raise urllib.error.URLError("connection reset /secret/path")
+        if self.truncate_after_write and req.method != "GET":
+            return Truncated(b"x")
         return resp
 
     def route(self, req: urllib.request.Request) -> Resp:
@@ -90,6 +103,8 @@ class FakeDrive:
         assert m, url.path
         fid = m.group(1)
         if req.method == "GET" and fid is None:
+            if self.listing_body is not None:
+                return Resp(self.listing_body)
             if self.bad_listing:
                 return Resp(json.dumps({"files": [{"id": "x"}]}).encode())
             parent = re.search(r"'([^']+)' in parents", q["q"][0]).group(1)  # type: ignore[union-attr]
@@ -242,6 +257,71 @@ class UpdateTests(Base):
         self.assertEqual(self.drive.files["doc"]["data"], b"new", "state did change, as the halt warns")
         with self.assertRaises(dw.DriveWriteError):
             self.be.trash("doc")
+
+
+class TransportBoundaryTests(Base):
+    def assert_halted(self, calls_before: int) -> None:
+        n = len(self.drive.reqs)
+        self.assertGreaterEqual(n, calls_before)
+        with self.assertRaises(dw.DriveWriteError):
+            self.be.mkdir("again", "root")
+        self.assertEqual(len(self.drive.reqs), n, "no request after a halt")
+
+    def test_truncated_mutation_response_is_uncertain_and_halts(self) -> None:
+        self.drive.truncate_after_write = True
+        for call in (lambda: self.be.mkdir("d", "root"), lambda: self.be.upload(self.src(b"x"), "root", "x.md")):
+            self.setUp()
+            self.drive.truncate_after_write = True
+            with self.assertRaises(dw.DriveWriteUncertain) as ctx:
+                call()
+            self.assertNotIn("secret", str(ctx.exception))
+            self.assert_halted(1)
+        self.setUp()
+        self.expect_doc()
+        self.drive.truncate_after_write = True
+        with self.assertRaises(dw.DriveWriteUncertain):
+            self.be.update("doc", self.src(b"new"))
+        self.assertEqual(self.drive.files["doc"]["data"], b"new")
+        self.assert_halted(1)
+
+    def test_truncated_byte_readback_is_uncertain_and_halts(self) -> None:
+        self.expect_doc()
+        self.drive.truncate_download = True
+        with self.assertRaises(dw.DriveWriteUncertain):
+            self.be.update("doc", self.src(b"new"))
+        self.assert_halted(1)
+
+    def test_reads_are_sanitized(self) -> None:
+        self.drive.truncate_download = True
+        with self.assertRaises(dw.DriveWriteError) as ctx:
+            self.be.download("doc", Path(self.tmp.name) / "o")
+        self.assertNotIn("secret", str(ctx.exception))
+        for body_ in (b"[]", b'"x"', b"123", b"{"):
+            self.drive.listing_body = body_
+            with self.assertRaises(dw.DriveWriteError):
+                self.be.list("root")
+        with self.assertRaises(dw.DriveWriteError):
+            self.be.root_info("a/b")
+
+    def test_listing_rows_must_have_identity_name_and_type(self) -> None:
+        for row in ({"name": "x"}, {"id": "i", "name": "x"}, {"id": "i", "mimeType": "t"}, {"id": 1, "name": "x", "mimeType": "t"}, "x"):
+            self.drive.listing_body = json.dumps({"files": [row]}).encode()
+            with self.assertRaises(dw.DriveWriteError):
+                self.be.mkdir("d", "root")
+        self.assertEqual(self.drive.writes(), [])
+
+    def test_trash_verification_uses_the_raw_type_predicate(self) -> None:
+        for mime in ("", "application/vnd.google-apps.document"):
+            self.setUp()
+            self.expect_doc()
+            original = self.drive.meta
+
+            def lying(fid: str, mime: str = mime, original=original) -> dict:
+                return {**original(fid), "mimeType": mime} if self.drive.files[fid].get("trashed") else original(fid)
+
+            self.drive.meta = lying  # type: ignore[method-assign]
+            with self.assertRaises(dw.DriveWriteUncertain):
+                self.be.trash("doc")
 
 
 class CreateTests(Base):

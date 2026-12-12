@@ -30,6 +30,7 @@ name is not idempotency.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import mimetypes
 import re
@@ -81,6 +82,11 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _raw(mime: Any) -> bool:
+    """A regular byte file: a non-empty type that is neither a folder nor a native Google document."""
+    return isinstance(mime, str) and bool(mime) and mime != pd.FOLDER_MIME and not mime.startswith("application/vnd.google-apps.")
+
+
 def _id(value: str) -> str:
     if not isinstance(value, str) or not re.fullmatch(ID, value):
         raise DriveWriteError("a Drive file identity is malformed")
@@ -112,7 +118,7 @@ class WriteRestBackend(dr.ReadOnlyRestBackend):
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
             raise DriveWriteError(f"Drive request failed (HTTP {exc.code})") from None
-        except OSError:
+        except (OSError, http.client.HTTPException):
             raise DriveWriteError("Drive request failed (network error)") from None
         try:
             data = json.loads(raw.decode("utf-8")) if raw else {}
@@ -144,12 +150,22 @@ class WriteRestBackend(dr.ReadOnlyRestBackend):
 
     def list(self, folder_id: str) -> list[dict]:
         try:
-            return super().list(folder_id)
-        except (dr.AccessCheckError, ValueError):
+            return super().list(_id(folder_id))
+        except (dr.AccessCheckError, ValueError, AttributeError, TypeError, KeyError):
             raise DriveWriteError("Drive listing was incomplete or malformed") from None
         except urllib.error.HTTPError as exc:
             raise DriveWriteError(f"Drive request failed (HTTP {exc.code})") from None
-        except OSError:
+        except (OSError, http.client.HTTPException):
+            raise DriveWriteError("Drive request failed (network error)") from None
+
+    def root_info(self, folder_id: str) -> dict:
+        try:
+            return super().root_info(_id(folder_id))
+        except (ValueError, AttributeError, TypeError, KeyError):
+            raise DriveWriteError("Drive returned a malformed response") from None
+        except urllib.error.HTTPError as exc:
+            raise DriveWriteError(f"Drive request failed (HTTP {exc.code})") from None
+        except (OSError, http.client.HTTPException):
             raise DriveWriteError("Drive request failed (network error)") from None
 
     def download(self, file_id: str, out: Path) -> None:
@@ -157,13 +173,13 @@ class WriteRestBackend(dr.ReadOnlyRestBackend):
             super().download(_id(file_id), out)
         except urllib.error.HTTPError as exc:
             raise DriveWriteError(f"Drive request failed (HTTP {exc.code})") from None
-        except OSError:
+        except (OSError, http.client.HTTPException):
             raise DriveWriteError("Drive request failed (network error)") from None
 
     def _names(self, parent_id: str) -> set[str]:
         names: set[str] = set()
         for row in self.list(parent_id):
-            if not isinstance(row.get("name"), str) or not row["name"]:
+            if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k] for k in ("id", "name", "mimeType")):
                 raise DriveWriteError("Drive listing was incomplete or malformed")
             names.add(row["name"])
         return names
@@ -188,10 +204,9 @@ class WriteRestBackend(dr.ReadOnlyRestBackend):
             raise DriveWriteError("no plan expectation is registered for this file")
         want_md5, want_parent, want_name = self._expected[file_id]
         meta = self.metadata(file_id)
-        mime = meta.get("mimeType")
         if meta.get("id") != file_id or meta.get("trashed") is not False:
             raise DriveWriteError("target is missing, trashed or its state is not explicit")
-        if not isinstance(mime, str) or not mime or mime == pd.FOLDER_MIME or mime.startswith("application/vnd.google-apps."):
+        if not _raw(meta.get("mimeType")):
             raise DriveWriteError("target is not a raw file")
         if meta.get("name") != want_name:
             raise DriveWriteError("target name differs from the authorized plan")
@@ -221,10 +236,9 @@ class WriteRestBackend(dr.ReadOnlyRestBackend):
             if kind == "folder":
                 good = good and mime == pd.FOLDER_MIME and meta.get("trashed") is False
             elif kind == "trashed":
-                good = good and meta.get("trashed") is True and isinstance(mime, str) and mime != pd.FOLDER_MIME
+                good = good and meta.get("trashed") is True and _raw(mime)
             else:
-                good = good and meta.get("trashed") is False and isinstance(mime, str) and bool(mime) and mime != pd.FOLDER_MIME \
-                    and not mime.startswith("application/vnd.google-apps.")
+                good = good and meta.get("trashed") is False and _raw(mime)
             if good and data is not None:
                 good = meta.get("md5Checksum") == md5_bytes(data) and str(meta.get("size")) == str(len(data))
                 with tempfile.TemporaryDirectory() as scratch:
