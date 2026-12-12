@@ -12,7 +12,7 @@ Guarantees, each covered by a test:
   * nothing is written outside the scratch directory and the optional `--plan-json` file.
 
 Exit codes: 0 no drift, 2 drift, 4 no token, 5 root not verified, 6 raw read of Library-Index.md not verified,
-7 incomplete listing; anything else is a failure. Drift is only reported after the access checks pass.
+7 incomplete or malformed listing, 8 portable plan refused; anything else is a failure. Drift is only reported after the access checks pass.
 
 Usage:
     DRIVE_ACCESS_TOKEN=... python3 tools/drive_readonly.py --fail-on-drift [--plan-json plan.json]
@@ -32,11 +32,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import portable_drive_plan as portable
 import publish_drive as pd
 
 API = "https://www.googleapis.com/drive/v3/files"
-FIELDS = "nextPageToken,incompleteSearch,files(id,name,mimeType,size,md5Checksum,modifiedTime)"
+FIELDS = "nextPageToken,incompleteSearch,files(id,name,mimeType,size,md5Checksum,sha256Checksum,modifiedTime)"
 ROOT_FIELDS = "id,name,mimeType,trashed,capabilities/canListChildren"
+MAX_PAGES = 1000
 PROBE_FILE = "Library-Index.md"
 EXIT_ROOT, EXIT_RAW, EXIT_INCOMPLETE = 5, 6, 7
 Opener = Callable[[urllib.request.Request], Any]
@@ -76,6 +78,7 @@ class ReadOnlyRestBackend(pd.DriveBackend):
     def list(self, folder_id: str) -> list[dict]:
         out: list[dict] = []
         page: str | None = None
+        seen: set[str] = set()
         while True:
             q = {"q": f"'{folder_id}' in parents and trashed = false", "fields": FIELDS, "pageSize": "1000",
                  "supportsAllDrives": "true", "includeItemsFromAllDrives": "true"}
@@ -85,10 +88,16 @@ class ReadOnlyRestBackend(pd.DriveBackend):
                 data = json.loads(r.read().decode("utf-8"))
             if data.get("incompleteSearch"):
                 raise AccessCheckError(EXIT_INCOMPLETE, "Drive reported an incomplete listing")
-            out += data.get("files", [])
+            rows = data.get("files", [])
+            if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
+                raise AccessCheckError(EXIT_INCOMPLETE, "Drive returned a malformed listing")
+            out += rows
             page = data.get("nextPageToken")
             if not page:
                 return out
+            if not isinstance(page, str) or page in seen or len(seen) >= MAX_PAGES:
+                raise AccessCheckError(EXIT_INCOMPLETE, "Drive pagination did not terminate cleanly")
+            seen.add(page)
 
     def download(self, file_id: str, out: Path) -> None:
         with self._get(f"{API}/{urllib.parse.quote(file_id, safe='')}?alt=media&supportsAllDrives=true") as r:
@@ -133,7 +142,9 @@ def main(argv: list[str] | None = None, opener: Opener | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--drive-root-id", default=pd.DEFAULT_DRIVE_ROOT_ID)
     ap.add_argument("--token-env", default="DRIVE_ACCESS_TOKEN", help="name of the variable holding the short-lived token")
-    ap.add_argument("--plan-json", type=Path)
+    exports = ap.add_mutually_exclusive_group()
+    exports.add_argument("--plan-json", type=Path)
+    exports.add_argument("--portable-plan", type=Path, help="Write exact-source read-only plan outside the repository")
     ap.add_argument("--fail-on-drift", action="store_true")
     a = ap.parse_args(argv)
     token = os.environ.get(a.token_env, "")
@@ -143,8 +154,19 @@ def main(argv: list[str] | None = None, opener: Opener | None = None) -> int:
     be = ReadOnlyRestBackend(token, opener)
     try:
         verify_access(be, a.drive_root_id)
+        if a.portable_plan:
+            if a.drive_root_id != pd.DEFAULT_DRIVE_ROOT_ID:
+                raise portable.PortablePlanError("portable plan requires the configured mirror")
+            portable.check_output(a.portable_plan, pd.LIB)
+            envelope = portable.export_plan(be, a.drive_root_id, pd.LIB)
+            portable.write_plan(a.portable_plan, pd.LIB, envelope)
+            print(f"Portable plan: {len(envelope['actions'])} actions; digest {envelope['plan_sha256']}")
+            return 2 if a.fail_on_drift and envelope["actions"] else 0
         with tempfile.TemporaryDirectory() as scratch:
             plan = pd.build_plan(be, a.drive_root_id, pd.LIB, "versioned", Path(scratch), verify_bytes=False, seed_dir=None, retire_drafts=False)
+    except portable.PortablePlanError as exc:
+        print(f"Portable plan refused: {exc}", file=sys.stderr)
+        return 8
     except AccessCheckError as exc:
         print(f"drive_readonly: access check failed (exit {exc.code}): {exc}", file=sys.stderr)
         return exc.code

@@ -84,6 +84,13 @@ class BackendTests(unittest.TestCase):
         with self.assertRaises(dr.AccessCheckError):
             be.list("folder")
 
+    def test_repeated_page_token_and_malformed_rows_are_refused(self) -> None:
+        loop = {"files": [], "nextPageToken": "same"}
+        with self.assertRaises(dr.AccessCheckError):
+            dr.ReadOnlyRestBackend("t", Fake([dict(loop), dict(loop)])).list("folder")
+        with self.assertRaises(dr.AccessCheckError):
+            dr.ReadOnlyRestBackend("t", Fake([{"files": ["not-a-dict"]}])).list("folder")
+
     def test_download_writes_only_the_target(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / "x"
@@ -140,6 +147,20 @@ class MainTests(unittest.TestCase):
     def test_unreadable_or_mismatched_probe_file_fails(self) -> None:
         self.assertEqual(self._run(Mirror(body=b"")), dr.EXIT_RAW)
         self.assertEqual(self._run(Mirror(body=b"short")), dr.EXIT_RAW)
+
+    def test_portable_plan_refuses_existing_or_repo_output_before_planning(self) -> None:
+        f = Mirror()
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "plan.json"
+            out.write_text("x")
+            with mock.patch.dict(os.environ, {"DRIVE_ACCESS_TOKEN": "t"}), mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(dr.main(["--portable-plan", str(out)], f), 8)
+                self.assertEqual(dr.main(["--portable-plan", str(ROOT / "plan.json")], f), 8)
+            self.assertEqual(out.read_text(), "x")
+
+    def test_portable_plan_and_plan_json_are_mutually_exclusive(self) -> None:
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
+            dr.main(["--portable-plan", "a", "--plan-json", "b"], Fake())
 
     def test_incomplete_listing_fails_closed(self) -> None:
         self.assertEqual(self._run(Mirror(incomplete=True)), dr.EXIT_INCOMPLETE)
