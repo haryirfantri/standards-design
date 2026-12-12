@@ -315,5 +315,21 @@ class VersionTransitionTests(unittest.TestCase):
             self.run_plan((self.HEADER + "old\n").encode(), b"new\n")
 
 
+class ReasonHygieneTests(unittest.TestCase):
+    def test_every_refusal_message_is_a_fixed_safe_literal(self) -> None:
+        """The workflow may relay refusal reasons only because none can carry Drive or repository data."""
+        import ast
+        tree = ast.parse(Path(pp.__file__).read_text())
+        raises = [n for n in ast.walk(tree) if isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call)
+                  and getattr(n.exc.func, "id", "") == "PortablePlanError"]
+        self.assertGreater(len(raises), 10)
+        for node in raises:
+            call = node.exc
+            assert isinstance(call, ast.Call)
+            arg = call.args[0]
+            assert isinstance(arg, ast.Constant), ast.dump(arg)
+            self.assertRegex(str(arg.value), r"^[A-Za-z0-9 ./,-]{1,80}$")
+
+
 if __name__ == "__main__":
     unittest.main()

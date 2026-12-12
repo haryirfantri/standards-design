@@ -35,7 +35,7 @@ def good_plan() -> dict:
 SHIM = """#!/bin/bash
 if [ "$1" = "tools/drive_readonly.py" ]; then
   while [ $# -gt 0 ]; do [ "$1" = "--portable-plan" ] && out="$2"; shift; done
-  echo "$FAKE_LOG"
+  printf "%s\\n" "$FAKE_LOG"
   [ -n "$FAKE_PLAN" ] && printf '%s' "$FAKE_PLAN" > "$out"
   exit "$FAKE_STATUS"
 fi
@@ -44,7 +44,7 @@ exec "$REAL_PY" "$@"
 
 
 class StepTests(unittest.TestCase):
-    def run_step(self, status: int, plan: object | None) -> tuple[subprocess.CompletedProcess[str], Path, str]:
+    def run_step(self, status: int, plan: object | None, log: str | None = None) -> tuple[subprocess.CompletedProcess[str], Path, str]:
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
         (tmp / "bin").mkdir()
@@ -55,7 +55,7 @@ class StepTests(unittest.TestCase):
         summary = tmp / "summary.md"
         env = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "REAL_PY": sys.executable, "RUNNER_TEMP": str(tmp / "runner"),
                "GITHUB_STEP_SUMMARY": str(summary), "GITHUB_SHA": "a" * 40, "FAKE_STATUS": str(status),
-               "FAKE_LOG": f"traceback {SECRET}", "FAKE_PLAN": "" if plan is None else (plan if isinstance(plan, str) else json.dumps(plan)),
+               "FAKE_LOG": log if log is not None else f"traceback {SECRET}", "FAKE_PLAN": "" if plan is None else (plan if isinstance(plan, str) else json.dumps(plan)),
                "PYTHONPATH": str(ROOT / "tools"), "DRIVE_ACCESS_TOKEN": "t"}
         proc = subprocess.run(["bash", "-eo", "pipefail", "-c", step_script()], check=False, cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
         text = summary.read_text() if summary.exists() else ""
@@ -87,6 +87,16 @@ class StepTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 9)
             self.assertEqual(text, "")
             self.assertIn("summary refused", proc.stdout)
+
+
+class RefusalReasonTests(StepTests):
+    def test_allowlisted_reason_is_relayed_and_anything_else_is_not(self) -> None:
+        proc, _, _ = self.run_step(8, None, "Portable plan refused: unexpected mirror root entry")
+        self.assertIn("Portable plan refused: unexpected mirror root entry (exit 8).", proc.stdout)
+        proc, _, _ = self.run_step(8, None, f"Portable plan refused: path '{SECRET}' (id=abc)")
+        self.assertIn("unsafe or unverifiable input (exit 8)", proc.stdout)
+        proc, _, _ = self.run_step(8, None, f"Traceback\nPortable plan refused: ok\n{SECRET}")
+        self.assertNotIn(SECRET, proc.stdout)
 
 
 class HelperTests(unittest.TestCase):
