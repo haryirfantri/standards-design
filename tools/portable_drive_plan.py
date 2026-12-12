@@ -255,6 +255,28 @@ def check_output(path: Path, root: Path) -> None:
         raise PortablePlanError("portable plan output directory does not exist")
 
 
+KINDS = ("MKDIR", "UPLOAD", "UPDATE", "REMOVE")
+
+
+def summary_line(plan: dict[str, Any]) -> str:
+    """The only text a public log may carry: action counts by kind and the plan digest. Validates first."""
+    actions, sha = plan.get("actions"), plan.get("plan_sha256")
+    if plan.get("schema_version") != SCHEMA or not isinstance(actions, list) or not isinstance(sha, str):
+        raise PortablePlanError("malformed portable plan")
+    if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+        raise PortablePlanError("malformed plan digest")
+    if digest({k: v for k, v in plan.items() if k != "plan_sha256"}) != sha:
+        raise PortablePlanError("plan digest does not match its content")
+    counts = dict.fromkeys(KINDS, 0)
+    for act in actions:
+        kind = act.get("kind") if isinstance(act, dict) else None
+        if kind not in counts:
+            raise PortablePlanError("unknown action kind")
+        counts[kind] += 1
+    by_kind = ", ".join(f"{k} {n}" for k, n in counts.items() if n) or "none"
+    return f"Portable plan: {len(actions)} actions ({by_kind}); digest {sha}"
+
+
 def write_plan(path: Path, root: Path, plan: dict[str, Any]) -> None:
     """Create the private evidence file exclusively (mode 0600, no symlink following); never overwrite."""
     check_output(path, root)

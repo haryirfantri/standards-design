@@ -1,6 +1,11 @@
 name: Drive drift (read-only)
 on:
   workflow_dispatch:
+    inputs:
+      portable_plan:
+        description: Generate the read-only portable plan and publish only its digest and action counts
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -31,6 +36,7 @@ jobs:
           create_credentials_file: false
           export_environment_variables: false
       - name: Read-only drift probe
+        if: ${{ !inputs.portable_plan }}
         env:
           DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
         shell: bash
@@ -54,3 +60,32 @@ jobs:
           else
             echo "Prototype verdict: no drift detected (exit 0)." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Read-only portable plan (digest and counts only)
+        if: ${{ inputs.portable_plan }}
+        env:
+          DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        shell: bash
+        run: |
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/portable.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          status=0
+          python3 tools/drive_readonly.py --portable-plan "$work/plan.json" --fail-on-drift >"$work/run.log" 2>&1 || status=$?
+          case "$status" in
+            0|2) ;;
+            5) echo "Access not verified: configured mirror root is not a readable folder (exit 5)." ; exit 5 ;;
+            6) echo "Access not verified: raw read of the expected file failed (exit 6)." ; exit 6 ;;
+            7) echo "Access not verified: Drive returned an incomplete or malformed listing (exit 7)." ; exit 7 ;;
+            8) echo "Portable plan refused: unsafe or unverifiable input (exit 8)." ; exit 8 ;;
+            *) echo "Portable plan failed (exit $status)." ; exit "$status" ;;
+          esac
+          if ! summary="$(python3 tools/portable_plan_summary.py "$work/plan.json" 2>/dev/null)"; then
+            echo "Portable plan summary refused: the plan is missing or malformed."
+            exit 9
+          fi
+          {
+            echo "Source commit: $GITHUB_SHA"
+            echo "$summary"
+            echo "The plan file was discarded with the runner; only the digest and action counts are recorded."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$summary"
