@@ -182,13 +182,15 @@ class MainTests(unittest.TestCase):
 
     def test_portable_plan_prints_only_digest_and_counts(self) -> None:
         import portable_drive_plan as pp
-        env = {"actions": [{"kind": "UPDATE", "path": "secret/path.md"}, {"kind": "UPDATE", "path": "b"}, {"kind": "UPLOAD", "path": "c"}], "plan_sha256": "ab" * 32}
+        import portable_drive_plan as pp2
+        body = {"schema_version": pp2.SCHEMA, "actions": [{"kind": "UPDATE", "path": "secret/path.md"}, {"kind": "UPDATE", "path": "b"}, {"kind": "UPLOAD", "path": "c"}]}
+        env = {**body, "plan_sha256": pp2.digest(body)}
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"DRIVE_ACCESS_TOKEN": "t"}), \
                 mock.patch("sys.stdout", out), mock.patch.object(pp, "export_plan", return_value=env):
             code = dr.main(["--portable-plan", str(Path(d) / "p.json"), "--fail-on-drift"], Mirror())
         self.assertEqual(code, 2)
-        self.assertEqual(out.getvalue().strip(), "Portable plan: 3 actions (UPDATE 2, UPLOAD 1); digest " + "ab" * 32)
+        self.assertEqual(out.getvalue().strip(), "Portable plan: 3 actions (UPLOAD 1, UPDATE 2); digest " + str(env["plan_sha256"]))
         self.assertNotIn("secret", out.getvalue())
 
     def test_portable_plan_and_plan_json_are_mutually_exclusive(self) -> None:
@@ -240,9 +242,10 @@ class RepoFactsTests(unittest.TestCase):
         self.assertIn("create_credentials_file: false", src)
         self.assertIn("export_environment_variables: false", src)
         self.assertIn("python3 tools/drive_readonly.py --fail-on-drift", src)
-        self.assertIn('python3 tools/drive_readonly.py --portable-plan "$RUNNER_TEMP/portable-plan.json" --fail-on-drift', src)
-        self.assertIn('rm -f "$RUNNER_TEMP/portable-plan.json" "$RUNNER_TEMP/portable-plan.log"', src)
-        self.assertNotRegex(src, r"cat\s+[^\n]*portable-plan")
+        self.assertIn('python3 tools/drive_readonly.py --portable-plan "$work/plan.json" --fail-on-drift', src)
+        self.assertIn("trap 'rm -rf \"$work\"' EXIT", src)
+        self.assertIn("python3 tools/portable_plan_summary.py", src)
+        self.assertNotRegex(src, r"cat\s+[^\n]*(plan|run\.log)")
         self.assertNotRegex(src, r"(?m)^\s*uses:\s*actions/(upload-artifact|cache)")
         self.assertNotIn("--apply", src)
         self.assertNotIn("secrets.", src)
