@@ -5,13 +5,15 @@ Drive transaction. The complete plan belongs in an authorized private location.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -236,9 +238,26 @@ class FrozenDrive(pd.DriveBackend):
                        "archive_collisions": self.archive_collisions()})
 
 
+@dataclass
+class Capture:
+    """One verified observation: the plan envelope, the frozen Drive it came from, and the exact source files."""
+
+    envelope: dict[str, Any]
+    frozen: FrozenDrive
+    source_dir: Path
+
+
 def export_plan(backend: pd.DriveBackend, root_id: str, repo_root: Path,
                 verify_root: Callable[[], None] | None = None) -> dict[str, Any]:
-    """`verify_root` re-proves root access and the known-file anchor; it runs just before and after the Drive capture."""
+    with capture_plan(backend, root_id, repo_root, verify_root) as cap:
+        return cap.envelope
+
+
+@contextlib.contextmanager
+def capture_plan(backend: pd.DriveBackend, root_id: str, repo_root: Path,
+                 verify_root: Callable[[], None] | None = None) -> Iterator[Capture]:
+    """`verify_root` re-proves root access and the known-file anchor; it runs just before and after the Drive capture.
+    The scratch files (source bytes, Drive bytes) exist only while the context is open."""
     with tempfile.TemporaryDirectory() as scratch:
         tmp = Path(scratch)
         src, raw, planner = tmp / "source", tmp / "raw", tmp / "planner"
@@ -288,7 +307,7 @@ def export_plan(backend: pd.DriveBackend, root_id: str, repo_root: Path,
         result = {"schema_version": SCHEMA, "source": source,
                   "target": {"configured_root": "standards-design-mirror", "snapshot_sha256": frozen.snapshot_digest()},
                   "archive_policy": "versioned", "actions": actions}
-        return {**result, "plan_sha256": digest(result)}
+        yield Capture({**result, "plan_sha256": digest(result)}, frozen, src)
 
 
 def check_output(path: Path, root: Path) -> None:
