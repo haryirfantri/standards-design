@@ -6,7 +6,8 @@ import subprocess
 import tempfile
 import unittest
 import urllib.request
-from contextlib import AbstractContextManager
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Self
 from unittest import mock
@@ -195,6 +196,168 @@ class UncertainWriteTests(Fixture):
         self.assertEqual([o.status for o in result.outcomes].count("failed"), 1)
         self.assertEqual([o.status for o in result.outcomes].count("applied"), 0)
         self.assertIsNone(result.remaining_actions)
+
+
+class ReceiptTests(Fixture):
+    def test_public_receipt_binds_outcomes_and_private_evidence(self) -> None:
+        result = self.run_apply()
+        receipt = pa.publication_receipt(result)
+        self.assertTrue(receipt["verified"])
+        self.assertEqual(receipt["receipt_sha256"], pp.digest({k: v for k, v in receipt.items() if k != "receipt_sha256"}))
+        self.assertEqual(receipt["private_evidence_sha256"], pp.digest(result.private_evidence))
+        self.assertEqual(receipt["authorization_reference"], AUTH_URL)
+        for fid in self.drive.files:
+            self.assertNotIn(f'"{fid}"', json.dumps(receipt))
+        p = self.repo.parent / "receipt.json"
+        pa.write_private_receipt(p, self.repo, result)
+        self.assertEqual(json.loads(p.read_text())["receipt"], receipt)
+        with self.assertRaises(pp.PortablePlanError):
+            pa.write_private_receipt(p, self.repo, result)
+
+    def test_verified_archive_then_refused_active_is_recorded_separately(self) -> None:
+        original = self.be.upload_bytes
+
+        def upload(data: bytes, parent: str, name: str) -> str:
+            fid = original(data, parent, name)
+            if parent == "arch":
+                self.drive.files["gone"]["data"] = b"changed after archive"
+            return fid
+
+        with mock.patch.object(self.be, "upload_bytes", side_effect=upload):
+            result = self.run_apply()
+        failed = next(o for o in result.outcomes if o.status == "failed")
+        self.assertEqual(failed.archive_status, "verified")
+        self.assertEqual(failed.active_status, "refused")
+        self.assertEqual(failed.archive_sha256, pp.fingerprint(b"retired\n")["sha256"])
+        self.assertFalse(self.drive.files["gone"].get("trashed"))
+        self.assertFalse(pa.publication_receipt(result)["verified"])
+
+    def test_uncertain_archive_does_not_attempt_active_mutation(self) -> None:
+        original = self.be.upload_bytes
+
+        def upload(data: bytes, parent: str, name: str) -> str:
+            if parent == "arch":
+                self.drive.truncate_after_write = True
+            return original(data, parent, name)
+
+        with mock.patch.object(self.be, "upload_bytes", side_effect=upload):
+            result = self.run_apply()
+        failed = next(o for o in result.outcomes if o.status == "failed")
+        self.assertEqual(failed.archive_status, "uncertain")
+        self.assertIsNotNone(failed.archived_as)
+        self.assertEqual(failed.active_status, "not-attempted")
+        self.assertFalse(self.drive.files["gone"].get("trashed"))
+        self.assertTrue(result.halted)
+
+    def test_parent_move_refuses_active_mutation(self) -> None:
+        auth = self.auth()
+        original = self.be.mkdir
+
+        def mkdir(name: str, parent: str) -> str:
+            fid = original(name, parent)
+            self.drive.files["std"]["parents"] = ["arch"]
+            return fid
+
+        with mock.patch.object(self.be, "mkdir", side_effect=mkdir):
+            result = self.run_apply(auth)
+        self.assertFalse(result.verified)
+        self.assertFalse(self.drive.files["gone"].get("trashed"))
+        self.assertFalse(any(f["name"].startswith("gone_") for f in self.drive.files.values()))
+
+    def test_failed_final_capture_preserves_outcomes(self) -> None:
+        auth = self.auth()
+        original = pp.capture_plan
+        calls = 0
+
+        @contextmanager
+        def capture(*args: object, **kwargs: object) -> Iterator[pp.Capture]:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise pp.PortablePlanError("final observation failed")
+            with original(*args, **kwargs) as cap:  # type: ignore[arg-type]
+                yield cap
+
+        with mock.patch.object(pp, "capture_plan", side_effect=capture):
+            result = self.run_apply(auth)
+        self.assertTrue(result.complete)
+        self.assertFalse(result.verified)
+        self.assertEqual(result.verification, "unverified")
+        self.assertTrue(pa.publication_receipt(result)["halted"])
+
+    def test_changed_historical_archive_fails_final_verification(self) -> None:
+        self.drive.files["historical"] = {"name": "historic.md", "mime": "text/markdown", "parents": ["arch"], "data": b"old"}
+        auth = self.auth()
+        original = self.be.update_bytes
+
+        def update(fid: str, data: bytes) -> None:
+            original(fid, data)
+            self.drive.files["historical"]["data"] = b"changed"
+
+        with mock.patch.object(self.be, "update_bytes", side_effect=update):
+            result = self.run_apply(auth)
+        self.assertTrue(result.complete)
+        self.assertEqual(result.remaining_actions, 0)
+        self.assertFalse(result.archive_inventory_verified)
+        self.assertFalse(result.verified)
+
+    def test_versioned_update_archives_before_patch(self) -> None:
+        p = self.repo / "01_Standards" / "f.md"
+        p.write_text("| **Version** | `v1.1.0` |\nnew\n")
+        git(self.repo, "commit", "-qam", "versioned")
+        git(self.repo, "push", "-q", str(self.bare), "main")
+        outgoing = b"| **Version** | `v1.0.0` |\nold\n"
+        self.drive.files["same"]["data"] = outgoing
+        result = self.run_apply()
+        self.assertTrue(result.verified)
+        writes = self.drive.writes()
+        archive = next(i for i, r in enumerate(writes) if r.method == "POST" and isinstance(r.data, bytes) and b"f_v1.0.0.md" in r.data)
+        update = next(i for i, r in enumerate(writes) if r.method == "PATCH" and "/same?" in r.full_url)
+        self.assertLess(archive, update)
+        self.assertEqual(next(f["data"] for f in self.drive.files.values() if f["name"] == "f_v1.0.0.md"), outgoing)
+
+
+class IndexTamper(FakeDrive):
+    """Edits a non-archived Drive file the moment the first write arrives."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tampered = False
+
+    def __call__(self, req: urllib.request.Request) -> Resp:
+        if req.method != "GET" and not self.tampered:
+            self.tampered = True
+            self.files["idx"]["data"] = b"edited by someone else\n"
+        return super().__call__(req)
+
+
+class NonArchivedTargetTests(Fixture):
+    drive_cls = IndexTamper
+
+    def test_changed_non_archive_target_is_refused_without_a_write_to_it(self) -> None:
+        result = self.run_apply()
+        failed = [o for o in result.outcomes if o.status == "failed"]
+        self.assertEqual([(o.kind, o.path) for o in failed], [("UPDATE", "Library-Index.md")])
+        self.assertEqual(self.drive.files["idx"]["data"], b"edited by someone else\n")
+        self.assertFalse(result.verified)
+
+
+class PrivateReceiptTests(Fixture):
+    def test_private_receipt_is_exclusive_private_and_outside_the_repository(self) -> None:
+        result = self.run_apply()
+        out = Path(self._tmp.name) / "private"
+        out.mkdir()
+        target = out / "receipt.json"
+        pa.write_private_receipt(target, self.repo, result)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        saved = json.loads(target.read_text())
+        self.assertEqual(saved["receipt"]["receipt_sha256"], pa.publication_receipt(result)["receipt_sha256"])
+        for bad in (target, self.repo / "receipt.json", out / "missing" / "receipt.json"):
+            with self.assertRaises(pp.PortablePlanError):
+                pa.write_private_receipt(bad, self.repo, result)
+        public = json.dumps(pa.publication_receipt(result))
+        for fid in self.drive.files:
+            self.assertNotIn(f'"{fid}"', public)
 
 
 class InertTests(unittest.TestCase):
