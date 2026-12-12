@@ -162,7 +162,11 @@ def main(argv: list[str] | None = None, opener: Opener | None = None) -> int:
         if a.portable_plan:
             envelope = portable.export_plan(be, a.drive_root_id, pd.LIB, lambda: verify_access(be, a.drive_root_id))
             portable.write_plan(a.portable_plan, pd.LIB, envelope)
-            print(f"Portable plan: {len(envelope['actions'])} actions; digest {envelope['plan_sha256']}")
+            kinds: dict[str, int] = {}
+            for act in envelope["actions"]:
+                kinds[act["kind"]] = kinds.get(act["kind"], 0) + 1
+            by_kind = ", ".join(f"{k} {n}" for k, n in sorted(kinds.items())) or "none"
+            print(f"Portable plan: {len(envelope['actions'])} actions ({by_kind}); digest {envelope['plan_sha256']}")
             return 2 if a.fail_on_drift and envelope["actions"] else 0
         with tempfile.TemporaryDirectory() as scratch:
             plan = pd.build_plan(be, a.drive_root_id, pd.LIB, "versioned", Path(scratch), verify_bytes=False, seed_dir=None, retire_drafts=False)
