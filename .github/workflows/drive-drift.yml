@@ -6,6 +6,10 @@ on:
         description: Generate the read-only portable plan and publish only its digest and action counts
         type: boolean
         default: false
+      plan_report:
+        description: With portable_plan, also publish a public-safe review report (repository paths and SHA-256 values only)
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -64,6 +68,7 @@ jobs:
         if: ${{ inputs.portable_plan }}
         env:
           DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          PLAN_REPORT: ${{ inputs.plan_report }}
         shell: bash
         run: |
           umask 077
@@ -89,6 +94,17 @@ jobs:
           {
             echo "Source commit: $GITHUB_SHA"
             echo "$summary"
-            echo "The plan file was discarded with the runner; only the digest and action counts are recorded."
+            echo "The plan file was discarded with the runner."
           } >> "$GITHUB_STEP_SUMMARY"
           echo "$summary"
+          if [ "$PLAN_REPORT" = "true" ]; then
+            if ! report="$(python3 tools/portable_plan_review.py "$work/plan.json" --verify-source --current-main 2>/dev/null)"; then
+              echo "Portable plan review refused: the plan failed validation or source verification."
+              exit 10
+            fi
+            {
+              echo
+              echo "$report"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "Public-safe review report recorded in the job summary (repository paths and SHA-256 values only)."
+          fi

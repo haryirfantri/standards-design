@@ -39,12 +39,16 @@ if [ "$1" = "tools/drive_readonly.py" ]; then
   [ -n "$FAKE_PLAN" ] && printf '%s' "$FAKE_PLAN" > "$out"
   exit "$FAKE_STATUS"
 fi
+if [ "$1" = "tools/portable_plan_review.py" ]; then
+  printf "%s\\n" "$FAKE_REPORT"
+  exit "${FAKE_REVIEW_STATUS:-0}"
+fi
 exec "$REAL_PY" "$@"
 """
 
 
 class StepTests(unittest.TestCase):
-    def run_step(self, status: int, plan: object | None, log: str | None = None) -> tuple[subprocess.CompletedProcess[str], Path, str]:
+    def run_step(self, status: int, plan: object | None, log: str | None = None, extra: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess[str], Path, str]:
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
         (tmp / "bin").mkdir()
@@ -56,7 +60,7 @@ class StepTests(unittest.TestCase):
         env = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "REAL_PY": sys.executable, "RUNNER_TEMP": str(tmp / "runner"),
                "GITHUB_STEP_SUMMARY": str(summary), "GITHUB_SHA": "a" * 40, "FAKE_STATUS": str(status),
                "FAKE_LOG": log if log is not None else f"traceback {SECRET}", "FAKE_PLAN": "" if plan is None else (plan if isinstance(plan, str) else json.dumps(plan)),
-               "PYTHONPATH": str(ROOT / "tools"), "DRIVE_ACCESS_TOKEN": "t"}
+               "PYTHONPATH": str(ROOT / "tools"), "DRIVE_ACCESS_TOKEN": "t", **(extra or {})}
         proc = subprocess.run(["bash", "-eo", "pipefail", "-c", step_script()], check=False, cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
         text = summary.read_text() if summary.exists() else ""
         self.assertEqual(list((tmp / "runner").iterdir()), [], "plan and log must be removed on every outcome")
@@ -87,6 +91,25 @@ class StepTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 9)
             self.assertEqual(text, "")
             self.assertIn("summary refused", proc.stdout)
+
+
+class PlanReportTests(StepTests):
+    def test_report_is_opt_in_and_goes_to_the_summary(self) -> None:
+        extra = {"FAKE_REPORT": "REPORT-BODY"}
+        proc, _, text = self.run_step(0, good_plan(), extra=extra)
+        self.assertNotIn("REPORT-BODY", proc.stdout + text)
+        proc, _, text = self.run_step(0, good_plan(), extra={**extra, "PLAN_REPORT": "true"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("REPORT-BODY", text)
+        self.assertNotIn("REPORT-BODY", proc.stdout)
+        self.assertIn("Public-safe review report recorded", proc.stdout)
+
+    def test_failed_review_is_fixed_message_and_not_in_summary(self) -> None:
+        extra = {"PLAN_REPORT": "true", "FAKE_REPORT": f"leak {SECRET}", "FAKE_REVIEW_STATUS": "3"}
+        proc, _, text = self.run_step(0, good_plan(), extra=extra)
+        self.assertEqual(proc.returncode, 10)
+        self.assertIn("Portable plan review refused", proc.stdout)
+        self.assertNotIn("leak", text)
 
 
 class RefusalReasonTests(StepTests):
