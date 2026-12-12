@@ -1,4 +1,4 @@
-"""Guarded Drive write backend for the future publication executor (issue #167). Inert: nothing imports or runs it.
+"""Guarded Drive write backend for the future publication executor (issue #167). Inert: only the equally inert executor imports it; no workflow or command runs it.
 
 A `DriveBackend` that writes through the Drive REST API with a short-lived access token from an
 environment variable. No workflow, command line or default path uses it; a later executor must be bound
