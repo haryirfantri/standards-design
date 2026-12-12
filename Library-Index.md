@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **Register** | `Library-Index.md` *(Uncoded master register)* |
 | **Entity** | Irvantri Standards |
-| **Version** | `v2.5.24` |
+| **Version** | `v2.5.25` |
 | **Status** | `Approved` |
 | **Effective Date** | `2026-11-20` |
 | **Last Updated** | `2026-12-12` |
@@ -275,6 +275,7 @@ Where two controlled items conflict, precedence resolves strictly from top to bo
 | `REC-A04-063` | Claude Authoring Eligibility Waiver for Issues 146 and 147 | `05_Records/REC-A04-063_Claude-Authoring-Eligibility-Waiver-Issues-146-147.md` | `2026-12-12` | `A04`, `G01` | `Closed` | `2026-12-31` | Waiver of `G01 §5.2.3` for two pull requests (issues #146, #147) |
 | `REC-A04-064` | Exact SHA Verification Trust Boundary Pre-Release Gate | `05_Records/REC-A04-064_Exact-SHA-Verification-Trust-Boundary-Pre-Release-Gate.md` | `2026-12-12` | `A04`, `G01`, `H01`, `H02` | `Open` | `None` | Correction of the exact-SHA verification runner (issue #146) |
 | `REC-A04-068` | Repository-First Delivery Pre-Release Gate | `05_Records/REC-A04-068_Repository-First-Delivery-Pre-Release-Gate.md` | `2026-12-12` | `A01`, `A04`, `G01`, `H02` | `Open` | `None` | Issue #163. Repository-first delivery and checkpoint recovery. Approval and publication pending. |
+| `REC-A04-070` | Read-Only Drive Drift Workflow Pre-Release Gate | `05_Records/REC-A04-070_Read-Only-Drive-Drift-Workflow-Pre-Release-Gate.md` | `2026-12-12` | `A01`, `A04`, `G01`, `H01`, `H02` | `Open` | `None` | Issue #167. Manual read-only Drive drift workflow using keyless Workload Identity Federation; no write path, no publication change. Approval and first run pending. |
 
 ---
 
@@ -307,6 +308,7 @@ Where two controlled items conflict, precedence resolves strictly from top to bo
 
 | Version | Date | Type | Summary of Changes | Approver |
 | :--- | :--- | :--- | :--- | :--- |
+| `v2.5.25` | `2026-12-12` | Errata | Registered REC-A04-070 for the read-only Drive drift workflow (issue #167). | Hary Irfantri |
 | `v2.5.24` | `2026-12-12` | Errata | Synced `G01` (`v4.1.0`, `MINOR`): Establish repository-first delivery and retrievable checkpoints (5.5.11, G01-C5). | Hary Irfantri |
 | `v2.5.23` | `2026-12-12` | Errata | Close REC-A04-067 (issue #157) | Hary Irfantri |
 | `v2.5.22` | `2026-12-12` | Errata | Synced `G01` (`v4.0.0`, `MAJOR`): Issue 157: platform-neutral tasks and progressive operation-level capability checks with checkpoint continuity (4, 5.1.5, 5.2.2, 5.2.3, 5.2.8, 5.2.10, 5.2.12, new 5.2.15-5.2.16, 5.5.4, 5.5.7, 5.5.10, 5.11.2, G01-C2, G01-C5); formal assessment kept where explicitly required | Hary Irfantri |

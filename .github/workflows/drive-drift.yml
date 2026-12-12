@@ -1,0 +1,56 @@
+name: Drive drift (read-only)
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  drift:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: projects/1096502571613/locations/global/workloadIdentityPools/irvantri-standards-github/providers/github-actions
+          service_account: standards-design-publisher@irvantri-standards.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          access_token_lifetime: 1200s
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Read-only drift probe
+        env:
+          DRIVE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        shell: bash
+        run: |
+          set +e
+          python3 tools/drive_readonly.py --fail-on-drift >"$RUNNER_TEMP/drive-drift.log" 2>&1
+          status=$?
+          set -e
+          rm -f "$RUNNER_TEMP/drive-drift.log"
+          case "$status" in
+            0) echo "Read-only probe succeeded; no drift detected by prototype." ;;
+            2) echo "Read-only probe succeeded; drift detected." ;;
+            5) echo "Access not verified: configured mirror root is not a readable folder (exit 5)." ; exit 5 ;;
+            6) echo "Access not verified: raw read of the expected file failed (exit 6)." ; exit 6 ;;
+            7) echo "Access not verified: Drive returned an incomplete listing (exit 7)." ; exit 7 ;;
+            *) echo "Read-only probe failed (exit $status)." ; exit "$status" ;;
+          esac
+          echo "Source commit: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -eq 2 ]; then
+            echo "Prototype verdict: drift detected (exit 2)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Prototype verdict: no drift detected (exit 0)." >> "$GITHUB_STEP_SUMMARY"
+          fi

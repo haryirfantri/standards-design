@@ -11,6 +11,9 @@ Guarantees, each covered by a test:
   * the token is read from the named variable, never printed, and never put in a URL;
   * nothing is written outside the scratch directory and the optional `--plan-json` file.
 
+Exit codes: 0 no drift, 2 drift, 4 no token, 5 root not verified, 6 raw read of Library-Index.md not verified,
+7 incomplete listing; anything else is a failure. Drift is only reported after the access checks pass.
+
 Usage:
     DRIVE_ACCESS_TOKEN=... python3 tools/drive_readonly.py --fail-on-drift [--plan-json plan.json]
 The token must be a `drive.readonly` token for a principal that can read the mirror folder. This
@@ -32,8 +35,19 @@ from typing import Any
 import publish_drive as pd
 
 API = "https://www.googleapis.com/drive/v3/files"
-FIELDS = "nextPageToken,files(id,name,mimeType,size,md5Checksum,modifiedTime)"
+FIELDS = "nextPageToken,incompleteSearch,files(id,name,mimeType,size,md5Checksum,modifiedTime)"
+ROOT_FIELDS = "id,name,mimeType,trashed,capabilities/canListChildren"
+PROBE_FILE = "Library-Index.md"
+EXIT_ROOT, EXIT_RAW, EXIT_INCOMPLETE = 5, 6, 7
 Opener = Callable[[urllib.request.Request], Any]
+
+
+class AccessCheckError(RuntimeError):
+    """The token cannot be shown to read the intended mirror; this is never a drift verdict."""
+
+    def __init__(self, code: int, reason: str) -> None:
+        super().__init__(reason)
+        self.code = code
 
 
 def _default_opener(req: urllib.request.Request) -> Any:
@@ -53,6 +67,12 @@ class ReadOnlyRestBackend(pd.DriveBackend):
         req = urllib.request.Request(url, method="GET", headers={"Authorization": f"Bearer {self._token}", "Accept": "application/json"})
         return self._open(req)
 
+    def root_info(self, folder_id: str) -> dict:
+        q = {"fields": ROOT_FIELDS, "supportsAllDrives": "true"}
+        with self._get(f"{API}/{urllib.parse.quote(folder_id, safe='')}?{urllib.parse.urlencode(q)}") as r:
+            data = json.loads(r.read().decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+
     def list(self, folder_id: str) -> list[dict]:
         out: list[dict] = []
         page: str | None = None
@@ -63,6 +83,8 @@ class ReadOnlyRestBackend(pd.DriveBackend):
                 q["pageToken"] = page
             with self._get(f"{API}?{urllib.parse.urlencode(q)}") as r:
                 data = json.loads(r.read().decode("utf-8"))
+            if data.get("incompleteSearch"):
+                raise AccessCheckError(EXIT_INCOMPLETE, "Drive reported an incomplete listing")
             out += data.get("files", [])
             page = data.get("nextPageToken")
             if not page:
@@ -85,6 +107,28 @@ class ReadOnlyRestBackend(pd.DriveBackend):
         raise PermissionError("read-only backend: trash is not allowed")
 
 
+def verify_access(be: ReadOnlyRestBackend, root_id: str) -> None:
+    """Fail closed unless the configured root is a readable folder and a known file reads as raw bytes."""
+    try:
+        info = be.root_info(root_id)
+    except Exception as exc:  # noqa: BLE001
+        raise AccessCheckError(EXIT_ROOT, f"root metadata request failed ({type(exc).__name__})") from None
+    if info.get("id") != root_id or info.get("mimeType") != pd.FOLDER_MIME or info.get("trashed") or not (info.get("capabilities") or {}).get("canListChildren"):
+        raise AccessCheckError(EXIT_ROOT, "the configured root is missing, not a folder, trashed or not listable")
+    probe = next((i for i in be.list(root_id) if i.get("name") == PROBE_FILE and i.get("mimeType") != pd.FOLDER_MIME), None)
+    if probe is None:
+        raise AccessCheckError(EXIT_RAW, f"expected file {PROBE_FILE} is not visible in the root")
+    with tempfile.TemporaryDirectory() as scratch:
+        out = Path(scratch) / "probe"
+        try:
+            be.download(probe["id"], out)
+        except Exception as exc:  # noqa: BLE001
+            raise AccessCheckError(EXIT_RAW, f"raw read of {PROBE_FILE} failed ({type(exc).__name__})") from None
+        data = out.read_bytes()
+    if not data or ("size" in probe and str(len(data)) != str(probe["size"])):
+        raise AccessCheckError(EXIT_RAW, f"raw read of {PROBE_FILE} is empty or does not match its reported size")
+
+
 def main(argv: list[str] | None = None, opener: Opener | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--drive-root-id", default=pd.DEFAULT_DRIVE_ROOT_ID)
@@ -97,8 +141,13 @@ def main(argv: list[str] | None = None, opener: Opener | None = None) -> int:
         print(f"drive_readonly: {a.token_env} is not set; nothing was contacted", file=sys.stderr)
         return 4
     be = ReadOnlyRestBackend(token, opener)
-    with tempfile.TemporaryDirectory() as scratch:
-        plan = pd.build_plan(be, a.drive_root_id, pd.LIB, "versioned", Path(scratch), verify_bytes=False, seed_dir=None, retire_drafts=False)
+    try:
+        verify_access(be, a.drive_root_id)
+        with tempfile.TemporaryDirectory() as scratch:
+            plan = pd.build_plan(be, a.drive_root_id, pd.LIB, "versioned", Path(scratch), verify_bytes=False, seed_dir=None, retire_drafts=False)
+    except AccessCheckError as exc:
+        print(f"drive_readonly: access check failed (exit {exc.code}): {exc}", file=sys.stderr)
+        return exc.code
     print(f"=== Drive drift check (read-only) === planned actions: {len(plan.actions)}")
     for act in plan.actions:
         print(f"  [{act.kind:13s}] {act.target} - {act.detail}")

@@ -41,6 +41,31 @@ class Fake:
         return Resp(json.dumps(self.pages.pop(0)).encode())
 
 
+class Mirror(Fake):
+    """Routes root metadata, listing and raw reads like Drive would for the configured root."""
+
+    ID = dr.pd.DEFAULT_DRIVE_ROOT_ID
+
+    def __init__(self, files: list[dict] | None = None, body: bytes = b"index-bytes", root_error: bool = False,
+                 root: dict | None = None, root_extra: dict | None = None, incomplete: bool = False) -> None:
+        super().__init__(body=body)
+        self.files = [{"id": "f1", "name": dr.PROBE_FILE, "mimeType": "text/markdown", "size": "11"}] if files is None else files
+        self.root_error = root_error
+        self.root = root or {"id": self.ID, "mimeType": dr.pd.FOLDER_MIME, "trashed": False, "capabilities": {"canListChildren": True}, **(root_extra or {})}
+        self.incomplete = incomplete
+
+    def __call__(self, req: urllib.request.Request) -> Resp:
+        self.reqs.append(req)
+        url = req.full_url
+        if "alt=media" in url:
+            return Resp(self.body)
+        if "?q=" in url or "&q=" in url:
+            return Resp(json.dumps({"files": self.files, "incompleteSearch": self.incomplete}).encode())
+        if self.root_error:
+            raise OSError("404")
+        return Resp(json.dumps(self.root).encode())
+
+
 class BackendTests(unittest.TestCase):
     def test_list_paginates_and_sends_get_with_bearer_only_in_header(self) -> None:
         f = Fake([{"files": [{"id": "1", "name": "a"}], "nextPageToken": "p2"}, {"files": [{"id": "2", "name": "b"}]}])
@@ -53,6 +78,11 @@ class BackendTests(unittest.TestCase):
             self.assertNotIn("tok-123", r.full_url)
             self.assertEqual(r.get_header("Authorization"), "Bearer tok-123")
         self.assertIn("pageToken=p2", f.reqs[1].full_url)
+
+    def test_incomplete_listing_is_refused_by_the_backend(self) -> None:
+        be = dr.ReadOnlyRestBackend("t", Fake([{"files": [], "incompleteSearch": True}]))
+        with self.assertRaises(dr.AccessCheckError):
+            be.list("folder")
 
     def test_download_writes_only_the_target(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -88,19 +118,31 @@ class MainTests(unittest.TestCase):
             self.assertEqual(dr.main([], f), 4)
         self.assertEqual(f.reqs, [])
 
-    def test_empty_drive_reports_drift_and_exit_2_without_mutation(self) -> None:
-        # The mirror folder lists empty: every library file would be created, so there is drift.
-        class Empty(Fake):
-            def __call__(self, req: urllib.request.Request) -> Resp:
-                self.reqs.append(req)
-                return Resp(json.dumps({"files": []}).encode())
+    def _run(self, fake: Fake) -> int:
+        with mock.patch.dict(os.environ, {"DRIVE_ACCESS_TOKEN": "t"}), mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            return dr.main(["--fail-on-drift"], fake)
 
-        f = Empty()
-        with mock.patch.dict(os.environ, {"DRIVE_ACCESS_TOKEN": "t"}), mock.patch("sys.stdout", io.StringIO()):
-            code = dr.main(["--fail-on-drift"], f)
-        self.assertEqual(code, 2)
-        self.assertTrue(f.reqs)
+    def test_verified_access_with_missing_files_reports_drift_exit_2(self) -> None:
+        f = Mirror()
+        self.assertEqual(self._run(f), 2)
         self.assertTrue(all(r.get_method() == "GET" for r in f.reqs))
+
+    def test_empty_inaccessible_result_is_not_a_drift_verdict(self) -> None:
+        self.assertEqual(self._run(Mirror(files=[])), dr.EXIT_RAW)
+
+    def test_missing_or_denied_root_fails_distinctly(self) -> None:
+        self.assertEqual(self._run(Mirror(root_error=True)), dr.EXIT_ROOT)
+        self.assertEqual(self._run(Mirror(root={"id": "x", "mimeType": dr.pd.FOLDER_MIME, "capabilities": {"canListChildren": True}})), dr.EXIT_ROOT)
+        self.assertEqual(self._run(Mirror(root_extra={"mimeType": "text/plain"})), dr.EXIT_ROOT)
+        self.assertEqual(self._run(Mirror(root_extra={"trashed": True})), dr.EXIT_ROOT)
+        self.assertEqual(self._run(Mirror(root_extra={"capabilities": {"canListChildren": False}})), dr.EXIT_ROOT)
+
+    def test_unreadable_or_mismatched_probe_file_fails(self) -> None:
+        self.assertEqual(self._run(Mirror(body=b"")), dr.EXIT_RAW)
+        self.assertEqual(self._run(Mirror(body=b"short")), dr.EXIT_RAW)
+
+    def test_incomplete_listing_fails_closed(self) -> None:
+        self.assertEqual(self._run(Mirror(incomplete=True)), dr.EXIT_INCOMPLETE)
 
     def test_token_is_never_printed(self) -> None:
         out = io.StringIO()
@@ -119,11 +161,34 @@ class RepoFactsTests(unittest.TestCase):
         self.assertIn("--fail-on-drift", src)
         self.assertTrue(re.search(r"Defaults to a dry run", src))
 
-    def test_no_workflow_calls_the_prototype_or_holds_drive_credentials(self) -> None:
-        for p in (ROOT / ".github" / "workflows").glob("*.yml"):
+    def test_only_dedicated_workflow_calls_the_readonly_prototype(self) -> None:
+        workflows = ROOT / ".github" / "workflows"
+        dedicated = workflows / "drive-drift.yml"
+        self.assertTrue(dedicated.is_file())
+        for p in workflows.glob("*.yml"):
             t = p.read_text()
-            self.assertNotIn("drive_readonly", t, p.name)
+            if p != dedicated:
+                self.assertNotIn("drive_readonly", t, p.name)
             self.assertNotIn("publish_drive", t, p.name)
+
+    def test_drift_workflow_has_narrow_auth_and_manual_main_trigger(self) -> None:
+        src = (ROOT / ".github" / "workflows" / "drive-drift.yml").read_text()
+        self.assertRegex(src, r"(?m)^on:\n  workflow_dispatch:\n\npermissions: \{\}$")
+        self.assertIn("if: github.ref == 'refs/heads/main'", src)
+        self.assertIn("contents: read", src)
+        self.assertEqual(src.count("id-token: write"), 1)
+        self.assertIn("persist-credentials: false", src)
+        self.assertRegex(src, r"google-github-actions/auth@[0-9a-f]{40}\b")
+        self.assertIn("token_format: access_token", src)
+        self.assertIn("access_token_scopes: https://www.googleapis.com/auth/drive.readonly", src)
+        self.assertIn("create_credentials_file: false", src)
+        self.assertIn("export_environment_variables: false", src)
+        self.assertIn("python3 tools/drive_readonly.py --fail-on-drift", src)
+        self.assertNotIn("--apply", src)
+        self.assertNotIn("secrets.", src)
+        self.assertNotIn("upload-artifact", src)
+        self.assertNotRegex(src, r"(?m)^\s*(pull_request(?:_target)?|push|schedule|workflow_call):")
+        self.assertNotRegex(src, r"(?m)^\s*contents:\s*write\s*$")
 
 
 if __name__ == "__main__":
