@@ -21,6 +21,8 @@ REPOSITORY = "Irvantri-Standards/standards-design"
 MAIN = "refs/heads/main"
 REMOTE = "https://github.com/Irvantri-Standards/standards-design.git"
 SCHEMA = "1.0.0"
+MAX_ARCHIVE_DEPTH = 4
+MAX_ARCHIVE_ENTRIES = 5000
 
 
 class PortablePlanError(RuntimeError):
@@ -106,6 +108,10 @@ def source_snapshot(root: Path, dest: Path) -> dict[str, Any]:
     return {"repository": REPOSITORY, "ref": MAIN, "commit": head, "files": entries}
 
 
+Rows = list[dict[str, Any]]
+Collisions = dict[str, list[str]]
+
+
 class FrozenDrive(pd.DriveBackend):
     """Cache one observed tree and raw bytes; the canonical planner reads only this cache."""
 
@@ -117,37 +123,65 @@ class FrozenDrive(pd.DriveBackend):
         self.files: dict[str, dict[str, Any]] = {}
         self.dirs: dict[str, str] = {"": root_id}
         self.archive: list[dict] = []
+        self.where: dict[str, str] = {}
         self.seen = {root_id}
         self._walk(root_id, "")
 
-    def _items(self, folder: str) -> list[dict]:
+    @staticmethod
+    def _where(prefix: str) -> str:
+        if prefix == "99_Archive" or prefix.startswith("99_Archive/"):
+            return "archive"
+        return "root" if not prefix else "active"
+
+    def _items(self, folder: str, where: str) -> list[dict]:
+        """List one folder. Duplicate names are refused except in the append-only archive, where they are inventoried."""
         rows = self.backend.list(folder)
         if not isinstance(rows, list):
             raise PortablePlanError("invalid folder listing")
         names: set[str] = set()
         items = []
         for item in rows:
+            if not isinstance(item, dict):
+                raise PortablePlanError("invalid folder listing")
             name = safe_name(item.get("name"))
             fid, mime = item.get("id"), item.get("mimeType")
-            if name in names or not isinstance(fid, str) or not fid or not isinstance(mime, str) or not mime:
-                raise PortablePlanError("duplicate name or missing file identity")
+            if not isinstance(fid, str) or not fid or not isinstance(mime, str) or not mime:
+                if where == "archive":
+                    raise PortablePlanError("missing file identity in archive")
+                if where == "root":
+                    raise PortablePlanError("missing file identity in root")
+                raise PortablePlanError("missing file identity in active folder")
+            if where != "archive" and name in names:
+                if where == "root":
+                    raise PortablePlanError("duplicate name in root")
+                raise PortablePlanError("duplicate name in active folder")
             names.add(name)
             items.append(dict(item))
-        return sorted(items, key=lambda row: row["name"])
+        # Deterministic order by name and then by Drive identity, so equal observations hash equally.
+        return sorted(items, key=lambda row: (row["name"], row["id"]))
 
     def _walk(self, folder: str, prefix: str) -> None:
-        items = self._items(folder)
+        where = self._where(prefix)
+        items = self._items(folder, where)
         self.pages[folder] = items
+        self.where[folder] = where
         for item in items:
             name, fid, mime = item["name"], item["id"], item["mimeType"]
             rel = f"{prefix}/{name}" if prefix else name
             if fid in self.seen:
                 raise PortablePlanError("duplicate Drive identity or cycle")
             self.seen.add(fid)
-            if prefix == "99_Archive":
-                if mime == pd.FOLDER_MIME or mime.startswith("application/vnd.google-apps."):
-                    raise PortablePlanError("unexpected archive entry type")
-                self.archive.append(item)
+            if where == "archive":
+                # Existing archive content is inventoried (identity, type, size, checksums) and never fetched or changed.
+                if mime != pd.FOLDER_MIME and mime.startswith("application/vnd.google-apps."):
+                    raise PortablePlanError("non-raw Drive file in archive")
+                self.archive.append({**item, "path": prefix})
+                if mime == pd.FOLDER_MIME:
+                    if prefix.count("/") >= MAX_ARCHIVE_DEPTH or len(self.archive) > MAX_ARCHIVE_ENTRIES:
+                        raise PortablePlanError("archive inventory is too large or too deep")
+                    self._walk(fid, rel)
+                elif len(self.archive) > MAX_ARCHIVE_ENTRIES:
+                    raise PortablePlanError("archive inventory is too large or too deep")
                 continue
             if not prefix:
                 if name not in {*pd.ACTIVE_TOP, *pd.SKIP_DIRS}:
@@ -182,12 +216,24 @@ class FrozenDrive(pd.DriveBackend):
 
     def validate_observation(self) -> None:
         for folder, before in self.pages.items():
-            if canonical(self._items(folder)) != canonical(before):
+            if canonical(self._items(folder, self.where[folder])) != canonical(before):
                 raise PortablePlanError("Drive metadata or listing changed during capture")
+
+    def archive_inventory(self) -> Rows:
+        """Every archive entry (subfolders included), ordered by folder, name and Drive identity."""
+        return sorted(self.archive, key=lambda row: (row["path"], row["name"], row["id"]))
+
+    def archive_collisions(self) -> Collisions:
+        """Archive names that exist more than once, with their sorted identities (collision state for future names)."""
+        groups: Collisions = {}
+        for row in self.archive:
+            groups.setdefault(f"{row['path']}/{row['name']}", []).append(row["id"])
+        return {k: sorted(v) for k, v in sorted(groups.items()) if len(v) > 1}
 
     def snapshot_digest(self) -> str:
         # Identities and archive collision state are bound but not exported as plaintext.
-        return digest({"dirs": self.dirs, "files": self.files, "archive": self.archive})
+        return digest({"dirs": self.dirs, "files": self.files, "archive": self.archive_inventory(),
+                       "archive_collisions": self.archive_collisions()})
 
 
 def export_plan(backend: pd.DriveBackend, root_id: str, repo_root: Path,
