@@ -76,7 +76,10 @@ jobs:
             5) echo "Access not verified: configured mirror root is not a readable folder (exit 5)." ; exit 5 ;;
             6) echo "Access not verified: raw read of the expected file failed (exit 6)." ; exit 6 ;;
             7) echo "Access not verified: Drive returned an incomplete or malformed listing (exit 7)." ; exit 7 ;;
-            8) echo "Portable plan refused: unsafe or unverifiable input (exit 8)." ; exit 8 ;;
+            8)
+              reason="$(grep -E '^Portable plan refused: [A-Za-z0-9 ./,-]{1,80}$' "$work/run.log" | head -n 1 || true)"
+              echo "${reason:-Portable plan refused: unsafe or unverifiable input} (exit 8)."
+              exit 8 ;;
             *) echo "Portable plan failed (exit $status)." ; exit "$status" ;;
           esac
           if ! summary="$(python3 tools/portable_plan_summary.py "$work/plan.json" 2>/dev/null)"; then
