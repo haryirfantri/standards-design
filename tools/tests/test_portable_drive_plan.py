@@ -252,6 +252,38 @@ class FrozenTests(unittest.TestCase):
             frozen.validate_observation()
 
 
+class AnchorTests(unittest.TestCase):
+    def export(self, fake: Fake, verify: object = None) -> dict:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pp, "source_snapshot", source), \
+                mock.patch.object(pp, "check_main", return_value="a" * 40):
+            return pp.export_plan(fake, "root", Path(tmp), verify)  # type: ignore[arg-type]
+
+    def test_empty_or_indexless_frozen_root_is_refused(self) -> None:
+        fake = Fake()
+        fake.items["root"] = [fake.items["root"][1]]
+        with self.assertRaises(pp.PortablePlanError):
+            self.export(fake)
+        fake = Fake()
+        fake.items["root"][0]["size"] = "0"
+        fake.content = b""
+        with self.assertRaises(pp.PortablePlanError):
+            self.export(fake)
+
+    def test_root_is_reverified_before_and_after_capture(self) -> None:
+        calls: list[int] = []
+        self.export(Fake(), lambda: calls.append(1))
+        self.assertEqual(len(calls), 2)
+
+        def lost() -> None:
+            if calls:
+                raise pp.PortablePlanError("root lost")
+            calls.append(1)
+
+        calls.clear()
+        with self.assertRaises(pp.PortablePlanError):
+            self.export(Fake(), lost)
+
+
 class VersionTransitionTests(unittest.TestCase):
     HEADER = "| **Version** | `v1.0.0` |\n"
 

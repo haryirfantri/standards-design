@@ -156,7 +156,29 @@ class MainTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"DRIVE_ACCESS_TOKEN": "t"}), mock.patch("sys.stderr", io.StringIO()):
                 self.assertEqual(dr.main(["--portable-plan", str(out)], f), 8)
                 self.assertEqual(dr.main(["--portable-plan", str(ROOT / "plan.json")], f), 8)
+                self.assertEqual(dr.main(["--portable-plan", str(Path(d) / "new.json"), "--drive-root-id", "other"], f), 8)
             self.assertEqual(out.read_text(), "x")
+        self.assertEqual(f.reqs, [])
+
+    def test_access_lost_after_first_probe_does_not_yield_a_plan(self) -> None:
+        class Vanishing(Mirror):
+            lists = 0
+
+            def __call__(self, req: urllib.request.Request) -> Resp:
+                if "?q=" in req.full_url:
+                    type(self).lists += 1
+                    if self.lists > 1:
+                        self.files = []
+                return super().__call__(req)
+
+        import portable_drive_plan as pp
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"DRIVE_ACCESS_TOKEN": "t"}), \
+                mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()), \
+                mock.patch.object(pp, "check_main", return_value="a" * 40), \
+                mock.patch.object(pp, "source_snapshot", lambda root, dest: {"repository": pp.REPOSITORY, "ref": pp.MAIN, "commit": "a" * 40, "files": []}):
+            out = Path(d) / "plan.json"
+            self.assertEqual(dr.main(["--portable-plan", str(out)], Vanishing()), dr.EXIT_RAW)
+            self.assertFalse(out.exists())
 
     def test_portable_plan_and_plan_json_are_mutually_exclusive(self) -> None:
         with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):

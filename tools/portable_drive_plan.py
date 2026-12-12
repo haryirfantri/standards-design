@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -189,14 +190,21 @@ class FrozenDrive(pd.DriveBackend):
         return digest({"dirs": self.dirs, "files": self.files, "archive": self.archive})
 
 
-def export_plan(backend: pd.DriveBackend, root_id: str, repo_root: Path) -> dict[str, Any]:
+def export_plan(backend: pd.DriveBackend, root_id: str, repo_root: Path,
+                verify_root: Callable[[], None] | None = None) -> dict[str, Any]:
+    """`verify_root` re-proves root access and the known-file anchor; it runs just before and after the Drive capture."""
     with tempfile.TemporaryDirectory() as scratch:
         tmp = Path(scratch)
         src, raw, planner = tmp / "source", tmp / "raw", tmp / "planner"
         for folder in (src, raw, planner):
             folder.mkdir()
         source = source_snapshot(repo_root, src)
+        if verify_root:
+            verify_root()
         frozen = FrozenDrive(backend, root_id, raw)
+        anchor = frozen.files.get("Library-Index.md")
+        if not anchor or not anchor["size"]:
+            raise PortablePlanError("known Library-Index.md anchor is missing or empty in the frozen mirror")
         local = {item["path"]: {k: item[k] for k in ("size", "sha256")} for item in source["files"]}
         remote = {p: {k: v[k] for k in ("size", "sha256")} for p, v in frozen.files.items()}
         local_dirs, _ = pd.local_tree(src)
@@ -227,6 +235,8 @@ def export_plan(backend: pd.DriveBackend, root_id: str, repo_root: Path) -> dict
                             "reason": a.archive_reason},
             })
         frozen.validate_observation()
+        if verify_root:
+            verify_root()
         if check_main(repo_root) != source["commit"]:
             raise PortablePlanError("canonical main changed during planning")
         result = {"schema_version": SCHEMA, "source": source,

@@ -153,12 +153,14 @@ def main(argv: list[str] | None = None, opener: Opener | None = None) -> int:
         return 4
     be = ReadOnlyRestBackend(token, opener)
     try:
-        verify_access(be, a.drive_root_id)
         if a.portable_plan:
+            # Local preconditions first: nothing is read from Drive for an unusable request.
             if a.drive_root_id != pd.DEFAULT_DRIVE_ROOT_ID:
                 raise portable.PortablePlanError("portable plan requires the configured mirror")
             portable.check_output(a.portable_plan, pd.LIB)
-            envelope = portable.export_plan(be, a.drive_root_id, pd.LIB)
+        verify_access(be, a.drive_root_id)
+        if a.portable_plan:
+            envelope = portable.export_plan(be, a.drive_root_id, pd.LIB, lambda: verify_access(be, a.drive_root_id))
             portable.write_plan(a.portable_plan, pd.LIB, envelope)
             print(f"Portable plan: {len(envelope['actions'])} actions; digest {envelope['plan_sha256']}")
             return 2 if a.fail_on_drift and envelope["actions"] else 0
