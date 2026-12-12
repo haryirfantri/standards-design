@@ -229,7 +229,7 @@ class RepoFactsTests(unittest.TestCase):
 
     def test_drift_workflow_has_narrow_auth_and_manual_main_trigger(self) -> None:
         src = (ROOT / ".github" / "workflows" / "drive-drift.yml").read_text()
-        self.assertRegex(src, r"(?m)^on:\n  workflow_dispatch:\n    inputs:\n      portable_plan:\n(?:        .*\n)+\npermissions: \{\}$")
+        self.assertRegex(src, r"(?m)^on:\n  workflow_dispatch:\n    inputs:\n      portable_plan:\n(?:        .*\n)+      plan_report:\n(?:        .*\n)+\npermissions: \{\}$")
         self.assertIn("default: false", src)
         self.assertIn("type: boolean", src)
         self.assertIn("if: github.ref == 'refs/heads/main'", src)
